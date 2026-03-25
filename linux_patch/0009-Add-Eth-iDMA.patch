@@ -1,0 +1,827 @@
+diff --git a/drivers/net/ethernet/lowrisc/lowrisc_100MHz.c b/drivers/net/ethernet/lowrisc/lowrisc_100MHz.c
+index 0132b0c..89b94d9 100644
+--- a/drivers/net/ethernet/lowrisc/lowrisc_100MHz.c
++++ b/drivers/net/ethernet/lowrisc/lowrisc_100MHz.c
+@@ -20,7 +20,7 @@
+  * You should have received a copy of the GNU General Public License
+  * along with this program; if not, see <http://www.gnu.org/licenses/>.
+  */
+-
++/* lowrisc_100MHz.c */
+ #include <linux/kernel.h>
+ #include <linux/module.h>
+ #include <linux/mii.h>
+@@ -49,6 +49,7 @@
+ #include <linux/mdio-bitbang.h>
+ #include <linux/mdio-gpio.h>
+ #include "lowrisc_100MHz.h"
++#include <linux/if_arp.h>
+ 
+ #define DRIVER_AUTHOR	"WOOJUNG HUH <woojung.huh@microchip.com>"
+ #define DRIVER_DESC	"Microchip LAN8720 PHY driver"
+@@ -59,7 +60,9 @@
+ #define XEL_HEADER_IP_LENGTH_OFFSET	16	/* IP Length Offset */
+ 
+ #define TX_TIMEOUT		(60*HZ)		/* Tx timeout is 60 seconds. */
+-
++#define REQ_READY_TIMEOUT (200*HZ)
++#define PHY_TIMEOUT       (500*HZ)
++#define RSP_VALID_TIMEOUT (500*HZ)
+ /**
+  * struct net_local - Our private per device data
+  * @ndev:		instance of the network device
+@@ -74,84 +77,71 @@ struct net_local {
+   void __iomem *ioaddr;
+   struct net_device *ndev;
+   u32 msg_enable;
+-  
++
+   struct phy_device *phy_dev;
+   struct mii_bus *mii_bus;
+   int last_duplex;
+   int last_carrier;
+-  
++
+   /* Spinlock */
+   struct mutex lock;
+   uint32_t last_mdio_gpio;
+   int irq, num_tests, phy_addr;
+ 
+   struct napi_struct napi;
++
++  /* Spinlock for ISR and process context synchronization */
++  spinlock_t dma_lock;
+ };
+ 
++//uint8_t data[1600];
+ static void inline eth_write(struct net_local *priv, size_t addr, int data)
+ {
+-  volatile uint64_t *eth_base = (volatile uint64_t *)(priv->ioaddr);
+-  eth_base[addr >> 3] = data;
++  volatile uint32_t *eth_base = (volatile uint32_t *)((char *)priv->ioaddr + addr);
++  *eth_base = data;
+ }
+ 
+-static void inline eth_copyout(struct net_local *priv, uint8_t *data, int len)
++static volatile inline int eth_read(struct net_local *priv, size_t addr)
+ {
+-  int i, rnd = ((len-1)|7)+1;
+-  volatile uint64_t *eth_base = (volatile uint64_t *)(priv->ioaddr);
+-  if (!(((size_t)data) & 7))
+-    {
+-      uint64_t *ptr = (uint64_t *)data;
+-      for (i = 0; i < rnd/8; i++)
+-        eth_base[TXBUFF_OFFSET/8 + i] = ptr[i];
+-    }
+-  else // We can't unfortunately rely on the skb being word aligned
+-    {
+-      uint64_t notptr;
+-      for (i = 0; i < rnd/8; i++)
+-        {
+-          memcpy(&notptr, data+(i<<3), sizeof(uint64_t));
+-          eth_base[TXBUFF_OFFSET/8 + i] = notptr;
+-        }
+-    }
++  volatile uint32_t *eth_base = (volatile uint32_t *)((char *)priv->ioaddr + addr);
++  return *eth_base;
+ }
+ 
+-static volatile inline int eth_read(struct net_local *priv, size_t addr)
++void print_regs(struct net_local *priv)
+ {
+-  volatile uint64_t *eth_base = (volatile uint64_t *)(priv->ioaddr);
+-  return eth_base[addr >> 3];
++  uint32_t regs[23] = {0};
++  uint8_t i = 0;
++  uint8_t offset = 0;
++  printk("--------");
++  for(i = 0; i < 23; i++){
++    offset = i*0x4;
++  regs[i] = eth_read(priv,offset);
++  printk("reg n %u with offset 0x%x = 0x%x\n",i,offset,regs[i]);
++}
++  printk("--------");
+ }
+ 
+-static inline void eth_copyin(struct net_local *priv, uint8_t *data, int len, int start)
++/* Helper function to align skb->data to 8-byte boundary */
++static inline void align_skb_data(struct sk_buff *skb)
+ {
+-  int i, rnd = ((len-1)|7)+1;
+-  volatile uint64_t *eth_base = (volatile uint64_t *)(priv->ioaddr);
+-  if (!(((size_t)data) & 7))
+-    {
+-      uint64_t *ptr = (uint64_t *)data;
+-      for (i = 0; i < rnd/8; i++)
+-        ptr[i] = eth_base[start + i];
+-    }
+-  else // We can't unfortunately rely on the skb being word aligned
+-    {
+-      for (i = 0; i < rnd/8; i++)
+-        {
+-          uint64_t notptr = eth_base[start + i];
+-          memcpy(data+(i<<3), &notptr, sizeof(uint64_t));
+-        }
+-    }
++    /* Calculate how much to reserve to align to 8 bytes */
++    size_t align = (8 - ((size_t)(skb->data) & 7)) & 7;
++    skb_reserve(skb, align);
+ }
+ 
+ static void inline eth_enable_irq(struct net_local *priv)
+ {
+-  volatile uint64_t *eth_base = (volatile uint64_t *)(priv->ioaddr);
+-  eth_base[MACHI_OFFSET >> 3] |= MACHI_IRQ_EN;
++  volatile uint32_t *eth_base = (volatile uint32_t *)((char *)priv->ioaddr + MACHI_OFFSET);
++  *eth_base |= MACHI_IRQ_EN;
++  printk("irq enabled\n");
+   mmiowb();
+ }
+ 
+ static void inline eth_disable_irq(struct net_local *priv)
+ {
+-  volatile uint64_t *eth_base = (volatile uint64_t *)(priv->ioaddr);
+-  eth_base[MACHI_OFFSET >> 3] &= ~MACHI_IRQ_EN;
++  volatile uint32_t *eth_base = (volatile uint32_t *)((char*)priv->ioaddr + MACHI_OFFSET);
++  *eth_base &= ~MACHI_IRQ_EN;
++  printk("irq disabled\n");
+   mmiowb();
+ }
+ 
+@@ -175,7 +165,7 @@ static void lowrisc_update_address(struct net_local *priv, u8 *address_ptr)
+   mutex_lock(&priv->lock);
+   eth_write(priv, MACLO_OFFSET, htonl(macaddr_lo));
+   eth_write(priv, MACHI_OFFSET, htons(macaddr_hi));
+-  eth_write(priv, RFCS_OFFSET, 8); /* use 8 buffers */
++  //eth_write(priv, RFCS_OFFSET, 1); /* use 1 buffers */
+   mutex_unlock(&priv->lock);
+ }
+ 
+@@ -262,13 +252,14 @@ static int lowrisc_close(struct net_device *ndev)
+ 	netif_stop_queue(ndev);
+         napi_disable(&priv->napi);
+         mutex_lock(&priv->lock);
++  printk("in close func\n");
+ 	eth_disable_irq(priv);
+         mutex_unlock(&priv->lock);
+ 	if (priv->irq)
+ 		free_irq(priv->irq, priv);
+ 	priv->irq = 0;
+         printk("Close device, free interrupt\n");
+-        
++
+ 	if (priv->phy_dev)
+ 		phy_disconnect(priv->phy_dev);
+ 	priv->phy_dev = NULL;
+@@ -342,7 +333,7 @@ static int lowrisc_mii_probe(struct net_device *ndev)
+ 
+ 	phyname = phydev_name(phydev);
+ 	printk("Probing %s (address %d)\n", phyname, priv->phy_addr);
+-	
++
+ 	phydev = phy_connect(ndev, phyname,
+ 			     lowrisc_phy_adjust_link, PHY_INTERFACE_MODE_MII);
+ 
+@@ -366,12 +357,12 @@ static int lowrisc_mii_probe(struct net_device *ndev)
+ static void mdio_dir(struct mdiobb_ctrl *ctrl, int dir)
+ {
+   struct net_local *priv = (struct net_local *)ctrl; /* struct mdiobb_ctrl must be first in net_local for bitbang driver to work */
+-  volatile uint64_t *eth_base = (volatile uint64_t *)(priv->ioaddr);
++  volatile uint32_t *eth_base = (volatile uint32_t *)((char *)priv->ioaddr + MDIOCTRL_OFFSET);
+   if (dir)
+     priv->last_mdio_gpio |= MDIOCTRL_MDIOOEN_MASK; // output driving
+   else
+     priv->last_mdio_gpio &= ~MDIOCTRL_MDIOOEN_MASK; // input receiving
+-  eth_base[MDIOCTRL_OFFSET >> 3] = priv->last_mdio_gpio;
++  *eth_base = priv->last_mdio_gpio;
+   mmiowb();
+ }
+ 
+@@ -379,32 +370,32 @@ static int mdio_get(struct mdiobb_ctrl *ctrl)
+ {
+   int retval;
+   struct net_local *priv = (struct net_local *)ctrl; /* struct mdiobb_ctrl must be first in net_local for bitbang driver to work */
+-  volatile uint64_t *eth_base = (volatile uint64_t *)(priv->ioaddr);
+-  retval = eth_base[MDIOCTRL_OFFSET >> 3];
++  volatile uint32_t *eth_base = (volatile uint32_t *)((char *)priv->ioaddr + MDIOCTRL_OFFSET);
++  retval = *eth_base;
+   return retval & MDIOCTRL_MDIOIN_MASK ? 1:0;
+ }
+ 
+ static void mdio_set(struct mdiobb_ctrl *ctrl, int what)
+ {
+   struct net_local *priv = (struct net_local *)ctrl; /* struct mdiobb_ctrl must be first in net_local for bitbang driver to work */
+-  volatile uint64_t *eth_base = (volatile uint64_t *)(priv->ioaddr);
++  volatile uint32_t *eth_base = (volatile uint32_t *)((char *)priv->ioaddr + MDIOCTRL_OFFSET);
+   if (what)
+     priv->last_mdio_gpio |= MDIOCTRL_MDIOOUT_MASK;
+   else
+     priv->last_mdio_gpio &= ~MDIOCTRL_MDIOOUT_MASK;
+-  eth_base[MDIOCTRL_OFFSET >> 3] = priv->last_mdio_gpio;
++  *eth_base = priv->last_mdio_gpio;
+   mmiowb();
+ }
+ 
+ static void mdc_set(struct mdiobb_ctrl *ctrl, int what)
+ {
+   struct net_local *priv = (struct net_local *)ctrl; /* struct mdiobb_ctrl must be first in net_local for bitbang driver to work */
+-  volatile uint64_t *eth_base = (volatile uint64_t *)(priv->ioaddr);
++  volatile uint32_t *eth_base = (volatile uint32_t *)((char*)priv->ioaddr + MDIOCTRL_OFFSET);
+   if (what)
+     priv->last_mdio_gpio |= MDIOCTRL_MDIOCLK_MASK;
+   else
+     priv->last_mdio_gpio &= ~MDIOCTRL_MDIOCLK_MASK;
+-  eth_base[MDIOCTRL_OFFSET >> 3] = priv->last_mdio_gpio;
++  *eth_base = priv->last_mdio_gpio;
+   mmiowb();
+ }
+ 
+@@ -421,7 +412,7 @@ static int lowrisc_mii_init(struct net_device *ndev)
+         struct mii_bus *new_bus;
+ 	struct net_local *priv = netdev_priv(ndev);
+ 	int err = -ENXIO;
+-	
++
+ 	priv->ctrl.ops = &mdio_gpio_ops;
+         new_bus = alloc_mdio_bitbang(&(priv->ctrl));
+ 
+@@ -436,7 +427,7 @@ static int lowrisc_mii_init(struct net_device *ndev)
+         new_bus->phy_ignore_ta_mask = 0;
+ 
+ 	mutex_init(&(new_bus->mdio_lock));
+-	
++
+ 	priv->mii_bus = new_bus;
+ 	priv->mii_bus->priv = priv;
+ 
+@@ -462,6 +453,20 @@ static int lowrisc_mii_init(struct net_device *ndev)
+ err_out_1:
+ 	return err;
+ }
++
++void lowrisc_set_idma_for_rx(struct net_local *priv,  void *ptr)
++{
++// set the src address offset
++eth_write(priv,SRC_ADDR_OFFSET,0);
++eth_write(priv,DST_ADDR_OFFSET,(virt_to_phys(ptr)));
++//set the dst address offset
++//set protocol for src and dst
++eth_write(priv,SRC_PROTO_OFFSET,AXI_STREAM);
++eth_write(priv,DST_PROTO_OFFSET,AXI);
++//printk("before req valid \n");
++//print_regs(priv);
++
++}
+ /**********************/
+ /* Interrupt Handlers */
+ /**********************/
+@@ -473,84 +478,136 @@ static int lowrisc_mii_init(struct net_device *ndev)
+  * This function allocates memory for a socket buffer, fills it with data
+  * received and hands it over to the TCP/IP stack.
+  */
+-
+ static int lowrisc_ether_poll(struct napi_struct *napiptr, int budget)
+ {
+-  int rsr, buf, rx_count = 0;
+   struct net_local *priv = container_of(napiptr, struct net_local, napi);
+   struct net_device *ndev = priv->ndev;
+-  rsr = eth_read(priv, RSR_OFFSET);
+-  buf = rsr & RSR_RECV_FIRST_MASK;
+-  /* Check if there is Rx Data available */
+-  while ((rsr & RSR_RECV_DONE_MASK) && (rx_count < budget))
+-    {
+-      int len = eth_read(priv, RPLR_OFFSET+((buf&7)<<3)) - 4; /* discard FCS bytes ?? */
+-      if ((len >= 60) && (len <= ETH_FRAME_LEN + ETH_FCS_LEN))
+-	{
+-	  int rnd = ((len-1)|7)+1; /* round to a multiple of 8 */
+-	  struct sk_buff *skb = __napi_alloc_skb(&priv->napi, rnd, GFP_ATOMIC|__GFP_NOWARN); // Don't warn, just drop surplus packets
+-	  if (unlikely(!skb))
+-	    {
+-	      /* Couldn't get memory, we carry on regardless and drop if necessary */
+-	      ndev->stats.rx_dropped++;
+-	    }
+-	  else
+-	    {
+-	      int start = RXBUFF_OFFSET/8 + ((buf&7)<<8);
+-              skb_put(skb, len);	/* Tell the skb how much data we got */
+-	      
+-              eth_copyin(priv, skb->data, len, start);
+-              skb->protocol = eth_type_trans(skb, ndev);
+-              netif_receive_skb(skb);
+-              ndev->stats.rx_packets++;
+-              ndev->stats.rx_bytes += len;
+-              ++rx_count;
++  uint16_t rx_timeout = REQ_READY_TIMEOUT;
++  uint16_t valid_timeout = RSP_VALID_TIMEOUT;
++  int rx_count = 0;
++  unsigned long flags;
++
++  printk("rx start\n");
++
++  // /* Acquire the mutex interruptibly */
++  //   if (mutex_lock_interruptible(&priv->lock)) {
++  //       return 0; // Polling should gracefully exit if interrupted
++  //   }
++
++    /* Acquire the spinlock and disable local interrupts */
++    // spin_lock_irqsave(&priv->dma_lock, flags);
++
++  int len = eth_read(priv, DMA_LENGTH_OFFSET); /* discard FCS bytes ?? */
++  print_regs(priv);
++
++  //if ((len >= 60) && (len <= ETH_FRAME_LEN + ETH_FCS_LEN))
++  //  {
++      int rnd = ((len - 1) | 7) + 1; // Round up to a multiple of 8 //
++      struct sk_buff *skb = __napi_alloc_skb(&priv->napi, rnd+8, GFP_ATOMIC|__GFP_NOWARN); // Don't warn, just drop surplus packets
++      if (unlikely(!skb))
++        {
++          /* Couldn't get memory, we carry on regardless and drop if necessary */
++          ndev->stats.rx_dropped++;
++          // goto out_spin_unlock;
++        } else {
++            lowrisc_set_idma_for_rx(priv, skb->data);
++            printk("rx 6\n");
++
++            /* 3) Wait for REQ_READY_OFFSET (the hardware's ready-to-start signal) */
++            while (!eth_read(priv, REQ_READY_OFFSET)) {
++              if (!rx_timeout) {
++                pr_err("Timeout waiting for req ready to set\n");
++                                ndev->stats.rx_errors++;
++                            // goto out_spin_unlock;
++              }
++              rx_timeout--;
+             }
+-        }
+-      else
+-	  ndev->stats.rx_errors++;
+-      /* acknowledge, even if an error occurs, to reset irq */
+-      eth_write(priv, RSR_OFFSET, ++buf);
+-      rsr = eth_read(priv, RSR_OFFSET);
+-    }
+ 
+-  if (rsr & RSR_RECV_DONE_MASK)
+-    {
+-      return 1;
+-    }
+-  else
+-    {
+-      napi_complete_done(&priv->napi, rx_count);
+-      eth_enable_irq(priv);
+-      return 0;
+-    }
++            eth_write(priv, REQ_VALID_OFFSET, 1); // Trigger the iDMA
++            // wait for rsp valid the iDMA //
++            while (valid_timeout > 0) {
++              if (eth_read(priv, RSP_VALID_OFFSET)) {
++                printk("step 9\n");
++                break;
++              } else
++                //pr_info("RSP_VALID_OFFSET wait");
++                valid_timeout--;
++            }
++            if (valid_timeout == 0) {
++                pr_err("DMA RX timed out waiting for RSP_VALID\n");
++                // ndev->stats.rx_errors++;
++                // goto out_spin_unlock;
++
++            }
++
++            // memcpy(skb->data, aligned_data, len); // Copy aligned data back into `skb->data`
++            skb_put(skb, len);
++
++            printk(KERN_INFO "LowRISC: Received packet via DMA, length=%u\n", len);
++            int j;
++            for (j = 0; j < len; j++) {
++                printk(KERN_CONT "%02x ", skb->data[j]);
++                if (j % 16 == 15)
++                    printk(KERN_CONT "\n");
++            }
++
++            printk(KERN_CONT "\n");
++            printk("step 10\n");
++            skb->protocol = eth_type_trans(skb, ndev);
++            printk("step 11\n");
++            netif_receive_skb(skb); // pass the skb to the networking stack
++            printk("step 12\n");
++            ndev->stats.rx_packets++;
++            printk("step 13\n");
++            ndev->stats.rx_bytes += len;
++            printk("step 14\n");
++            rx_count++;
++          }
++  //} else
++    //  ndev->stats.rx_errors++;
++
++    printk("step 15\n");
++    napi_complete_done(&priv->napi, rx_count);
++    printk("in poll");
++
++     /* Release the spinlock and restore interrupt state */
++     // out_spin_unlock:
++    // spin_unlock_irqrestore(&priv->dma_lock, flags);
++    /* Release the mutex */
++    // mutex_unlock(&priv->lock);
++
++    eth_enable_irq(priv);
++    return 0;
+ }
+ 
++
+ irqreturn_t lowrisc_ether_isr(int irq, void *priv_id)
+ {
++
+   int rsr = 0;
+   struct net_local *priv = priv_id;
+   struct net_device *ndev = priv->ndev;
++  unsigned long flags;
++
++  /* Acquire the spinlock and disable local interrupts */
++  // spin_lock_irqsave(&priv->dma_lock, flags);
++
++  //print_regs(priv);
+   if (napi_schedule_prep(&priv->napi))
+     {
++      //printk("in isr\n");
+       eth_disable_irq(priv);
+       __napi_schedule(&priv->napi);
+     }
+-  else /* we are in denial of service mode */
+-    do
+-      {
+-        int buf = rsr & RSR_RECV_FIRST_MASK;
+-        ndev->stats.rx_dropped++;            
+-        eth_write(priv, RSR_OFFSET, ++buf);
+-        rsr = eth_read(priv, RSR_OFFSET);
+-      }
+-    while (rsr & RSR_RECV_DONE_MASK);
++   else{printk("denial\n");}/* we are in denial of service mode */
++   //  spin_unlock_irqrestore(&priv->dma_lock, flags);
+   return IRQ_HANDLED;
++
+ }
+ 
+ static int lowrisc_get_regs_len(struct net_device __always_unused *netdev)
+ {
+-#define LOWRISC_REGS_LEN 64	/* overestimate */
++#define LOWRISC_REGS_LEN 32	/* overestimate */
+   return LOWRISC_REGS_LEN * sizeof(u32);
+ }
+ 
+@@ -583,7 +640,7 @@ static const struct ethtool_ops lowrisc_ethtool_ops = {
+ 	.get_regs_len		= lowrisc_get_regs_len,
+ 	.get_regs		= lowrisc_get_regs,
+         .get_link_ksettings     = phy_ethtool_get_link_ksettings,
+-        .set_link_ksettings     = phy_ethtool_set_link_ksettings        
++        .set_link_ksettings     = phy_ethtool_set_link_ksettings
+ };
+ 
+ /**
+@@ -602,13 +659,14 @@ static int lowrisc_open(struct net_device *ndev)
+   ndev->ethtool_ops = &lowrisc_ethtool_ops;
+ 
+   /* Set the MAC address each time opened */
++
+   lowrisc_update_address(priv, ndev->dev_addr);
+-  
++
+   if (priv->phy_dev) {
+     linkmode_copy(priv->phy_dev->advertising, priv->phy_dev->supported);
+     phy_start(priv->phy_dev);
+   }
+-  
++
+   /* Grab the IRQ */
+   printk("Open device, request interrupt %d\n", priv->irq);
+   retval = request_irq(priv->irq, lowrisc_ether_isr, 0, ndev->name, priv);
+@@ -619,7 +677,7 @@ static int lowrisc_open(struct net_device *ndev)
+     priv->phy_dev = NULL;
+     return retval;
+   }
+-  
++
+   lowrisc_update_address(priv, ndev->dev_addr);
+ 
+   /* We're ready to go */
+@@ -627,10 +685,24 @@ static int lowrisc_open(struct net_device *ndev)
+   netif_start_queue(ndev);
+ 
+   /* enable the irq */
++  printk("in open\n");
+   eth_enable_irq(priv);
+   return 0;
+ }
+ 
++void lowrisc_set_idma_for_tx(struct net_local *priv, unsigned char *ptr, int len)
++{
++// set the src address offset
++eth_write(priv,SRC_ADDR_OFFSET,(virt_to_phys(ptr)));
++//set the dst address offset
++eth_write(priv,DST_ADDR_OFFSET,0);
++//set the packet length offset
++eth_write(priv,DMA_LENGTH_OFFSET,len);
++//set protocol for src and dst
++eth_write(priv,SRC_PROTO_OFFSET,AXI);
++eth_write(priv,DST_PROTO_OFFSET,AXI_STREAM);
++
++}
+ /**
+  * lowrisc_send - Transmit a frame
+  * @orig_skb:	Pointer to the socket buffer to be transmitted
+@@ -641,26 +713,132 @@ static int lowrisc_open(struct net_device *ndev)
+  * updates the stats and frees the socket buffer.
+  * Return:	0, always.
+  */
++
+ static netdev_tx_t lowrisc_send(struct sk_buff *new_skb, struct net_device *ndev)
+ {
+-	struct net_local *priv = netdev_priv(ndev);
+-	unsigned int len = new_skb->len;
+-        int rslt;
+-	if (mutex_is_locked(&priv->lock))
++    struct net_local *priv = netdev_priv(ndev);
++    unsigned int len = new_skb->len;
++    unsigned char *aligned_buf = NULL;  /* Bounce buffer if needed */
++    unsigned char *aligned_ptr = NULL;  /* Aligned pointer inside bounce buffer */
++    uint16_t tx_timeout = REQ_READY_TIMEOUT;
++    uint16_t phy_timeout = PHY_TIMEOUT;
++    unsigned long flags;
++
++    // if (mutex_is_locked(&priv->lock))
++    //   return NETDEV_TX_BUSY;
++
++    printk("tx start\n");
++
++    //  /* Acquire the mutex interruptibly */
++    // if (mutex_lock_interruptible(&priv->lock)) {
++    //     ndev->stats.tx_errors++;
++    //     return NETDEV_TX_BUSY;
++    // }
++    // printk("tx start 1\n");
++    //  /* Acquire the spinlock and disable local interrupts */
++    // spin_lock_irqsave(&priv->dma_lock, flags);
++
++    // printk("tx start 2\n");
++    // Check alignment of skb->data
++    if (((uintptr_t)new_skb->data & 7) != 0) {
++      printk(KERN_WARNING "Unaligned TX buffer address: 0x%p\n", new_skb->data);
++
++      /* 2a) Allocate a bounce buffer with extra space for alignment */
++      aligned_buf = kmalloc(len + 8, GFP_KERNEL);
++      if (!aligned_buf) {
++          pr_err("Failed to allocate aligned buffer for TX\n");
+           return NETDEV_TX_BUSY;
+-        rslt = eth_read(priv, TPLR_OFFSET);
+-        if (rslt & TPLR_BUSY_MASK)
++                     // goto out_spin_unlock;
++
++      }
++
++      /* 2b) Align the pointer within that buffer */
++      aligned_ptr = (unsigned char *)ALIGN((uintptr_t)aligned_buf, 8);
++      /* 2c) Copy the packet into the aligned area */
++      memcpy(aligned_ptr, new_skb->data, len);
++
++      /* 2d) Program the hardware to read from aligned_ptr */
++      lowrisc_set_idma_for_tx(priv, aligned_ptr, len);
++
++      /* Debug dump of aligned buffer */
++      printk(KERN_INFO "Aligned TX Buffer Dump, length=%u\n", len);
++      {
++        unsigned int k;
++        for (k = 0; k < len; k++) {
++            printk(KERN_CONT "%02x ", aligned_ptr[k]);
++            if (k % 16 == 15)
++                printk(KERN_CONT "\n");
++        }
++        printk(KERN_CONT "\n");
++      }
++    }  else {
++          /* Data is already 8-byte aligned, no bounce buffer needed */
++          lowrisc_set_idma_for_tx(priv, new_skb->data, len);
++      }
++
++      /* 3) Wait for REQ_READY_OFFSET (the hardware's ready-to-start signal) */
++      while (!eth_read(priv, REQ_READY_OFFSET)) {
++        if (!tx_timeout) {
++          pr_err("Timeout waiting for req ready to set\n");
++          /* Return BUSY so the stack may retry later */
++          /* If you want to drop the SKB,free it here. */
++          if (aligned_buf)
++            kfree(aligned_buf);
+           return NETDEV_TX_BUSY;
+-        eth_copyout(priv, new_skb->data, len);
+-        eth_write(priv, TPLR_OFFSET, len);
++        }
++        tx_timeout--;
++      }
++
++      /* 4) Log the original SKB data being sent */
++      printk(KERN_INFO "TX Packet Dump, length=%u\n", len);
++      {
++        unsigned int j;
++        for (j = 0; j < len; j++) {
++            printk(KERN_CONT "%02x ", new_skb->data[j]);
++            if (j % 16 == 15)
++                printk(KERN_CONT "\n");
++        }
++        printk(KERN_CONT "\n");
++      }
++
++      /* 5) Trigger the iDMA operation */
++      eth_write(priv, REQ_VALID_OFFSET, 1);
+ 
+-	skb_tx_timestamp(new_skb);
++      /* 6) Busy-wait for RSP_VALID_OFFSET = 1 (DMA complete) */
++      while (phy_timeout > 0) {
++        if (eth_read(priv, RSP_VALID_OFFSET)) {
++          printk("tx done\n");
+ 
+-	ndev->stats.tx_bytes += len;
+-	ndev->stats.tx_packets++;
+-	dev_consume_skb_any(new_skb);
++        /* If we allocated a bounce buffer, free it */
++        if (aligned_buf)
++          kfree(aligned_buf);
+ 
+-	return NETDEV_TX_OK;
++        // Update TX stats and consume the SKB */
++        skb_tx_timestamp(new_skb);
++        ndev->stats.tx_bytes += len;
++        ndev->stats.tx_packets++;
++        dev_consume_skb_any(new_skb);
++
++        /* Release the spinlock */
++    // spin_unlock_irqrestore(&priv->dma_lock, flags);
++    //     /* Release the mutex after DMA operation */
++    //     mutex_unlock(&priv->lock);
++
++        return NETDEV_TX_OK;
++      }
++       phy_timeout--;
++    }
++      /* 7) If we never saw RSP_VALID, time out */
++      pr_err("DMA timed out\n");
++      if (aligned_buf)
++        kfree(aligned_buf);
++
++      /* Release the spinlock */
++    spin_unlock_irqrestore(&priv->dma_lock, flags);
++        /* Release the mutex after DMA operation */
++      mutex_unlock(&priv->lock);
++      /* No stats update or freeing the SKB => The stack may retry or eventually time out. */
++      return NETDEV_TX_BUSY;
+ }
+ 
+ static int lowrisc_mii_ioctl(struct net_device *netdev, struct ifreq *ifr, int cmd)
+@@ -693,16 +871,15 @@ static struct net_device_stats *lowrisc_get_stats(struct net_device *ndev)
+ static void lowrisc_set_rx_mode(struct net_device *ndev)
+ {
+ 	struct net_local *priv = netdev_priv(ndev);
+-        volatile uint64_t *eth_base = (volatile uint64_t *)(priv->ioaddr);
+-
++        volatile uint32_t *eth_base = (volatile uint32_t *)((char*)priv->ioaddr + MACHI_OFFSET);
+         if (ndev->flags & IFF_PROMISC)
+           {
+             /* Set promiscuous. */
+-            eth_base[MACHI_OFFSET >> 3] |= MACHI_ALLPKTS_MASK;
++            *eth_base |= MACHI_ALLPKTS_MASK;
+           }
+         else
+           {
+-            eth_base[MACHI_OFFSET >> 3] &= ~MACHI_ALLPKTS_MASK;            
++            *eth_base &= ~MACHI_ALLPKTS_MASK;
+           }
+ }
+ static struct net_device_ops lowrisc_netdev_ops = {
+@@ -732,13 +909,14 @@ static struct net_device_ops lowrisc_netdev_ops = {
+  */
+ static int lowrisc_100MHz_probe(struct platform_device *ofdev)
+ {
++  printk("ETH-IDMA IP Kernel Driver V 0.3\n");
+ 	struct net_device *ndev = NULL;
+ 	struct net_local *priv = NULL;
+ 	struct device *dev = &ofdev->dev;
+         struct resource *lowrisc_ethernet;
+ 	unsigned char mac_address[7];
+ 	int rc = 0;
+-
++ /*First Step */
+         lowrisc_ethernet = platform_get_resource(ofdev, IORESOURCE_MEM, 0);
+ 
+ 	/* Create an ethernet device instance */
+@@ -749,14 +927,16 @@ static int lowrisc_100MHz_probe(struct platform_device *ofdev)
+ 	dev_set_drvdata(dev, ndev);
+ 	SET_NETDEV_DEV(ndev, &ofdev->dev);
+         platform_set_drvdata(ofdev, ndev);
+-        
++  /*step*/
+ 	priv = netdev_priv(ndev);
+ 	priv->ndev = ndev;
+-        priv->ioaddr = devm_ioremap_resource(&ofdev->dev, lowrisc_ethernet);
++  priv->ioaddr = devm_ioremap_resource(&ofdev->dev, lowrisc_ethernet);
++
+ 	mutex_init(&priv->lock);
++  spin_lock_init(&priv->dma_lock);  // Initialize the spinlock here
++
++  priv->num_tests = 1;
+ 
+-        priv->num_tests = 1;
+-        
+ 	ndev->netdev_ops = &lowrisc_netdev_ops;
+ 	ndev->flags &= ~IFF_MULTICAST;
+ 	ndev->watchdog_timeo = TX_TIMEOUT;
+@@ -768,28 +948,24 @@ static int lowrisc_100MHz_probe(struct platform_device *ofdev)
+                (size_t)(priv->ioaddr));
+ 
+         priv->irq = platform_get_irq(ofdev, 0);
+-        
+         /* get the MAC address set by the boot loader */
+         lowrisc_read_mac_address(priv, mac_address);
+ 	memcpy(ndev->dev_addr, mac_address, ETH_ALEN);
+ 
+ 	/* Set the MAC address in the Ether100MHz device */
+ 	lowrisc_update_address(priv, ndev->dev_addr);
+-
+ 	lowrisc_mii_init(ndev);
+-
+ 	/* Finally, register the device */
++  print_regs(priv);
+ 	rc = register_netdev(ndev);
+ 	if (rc) {
+           dev_err(dev,
+                   "Cannot register network device, aborting\n");
+           goto error;
+ 	}
+-
+ 	dev_info(dev, "Lowrisc Ether100MHz registered\n");
+-	
++	/* Last step */
+ 	return 0;
+-
+ error:
+ 	lowrisc_remove_ndev(ndev);
+ 	return rc;
+diff --git a/drivers/net/ethernet/lowrisc/lowrisc_100MHz.h b/drivers/net/ethernet/lowrisc/lowrisc_100MHz.h
+index 9d227c1..1c5068a 100644
+--- a/drivers/net/ethernet/lowrisc/lowrisc_100MHz.h
++++ b/drivers/net/ethernet/lowrisc/lowrisc_100MHz.h
+@@ -8,18 +8,27 @@
+ /* Register offsets (in bytes) for the LowRISC Core */
+ #define TXBUFF_OFFSET       0x1000          /* Transmit Buffer */
+ 
+-#define MACLO_OFFSET        0x0800          /* MAC address low 32-bits */
+-#define MACHI_OFFSET        0x0808          /* MAC address high 16-bits and MAC ctrl */
+-#define TPLR_OFFSET         0x0810          /* Tx packet length */
+-#define TFCS_OFFSET         0x0818          /* Tx frame check sequence register */
+-#define MDIOCTRL_OFFSET     0x0820          /* MDIO Control Register */
+-#define RFCS_OFFSET         0x0828          /* Rx frame check sequence register(read) and last register(write) */
+-#define RSR_OFFSET          0x0830          /* Rx status and reset register */
+-#define RBAD_OFFSET         0x0838          /* Rx bad frame and bad fcs register arrays */
+-#define RPLR_OFFSET         0x0840          /* Rx packet length register array */
+-
+-#define RXBUFF_OFFSET       0x4000          /* Receive Buffer */
+-
++#define MACLO_OFFSET        0x0000          /* MAC address low 32-bits */
++#define MACHI_OFFSET        0x0004          /* MAC address high 16-bits and MAC ctrl */
++#define MDIOCTRL_OFFSET     0x0008          /* MDIO Control Register */
++#define TXBUSY_OFFSET       0x000C          /* Tx Busy */
++#define TFCS_OFFSET         0x0010          /* Tx frame check sequence register */
++#define RFCS_OFFSET         0x0014          /* Rx frame check sequence register(read) and last register(write) */
++#define RSR_OFFSET          0x0018
++#define SRC_ADDR_OFFSET     0x001c
++#define DST_ADDR_OFFSET     0x0020
++#define DMA_LENGTH_OFFSET   0x0024
++#define SRC_PROTO_OFFSET    0x0028
++#define DST_PROTO_OFFSET    0x002C
++#define REQ_VALID_OFFSET    0x0044
++#define REQ_READY_OFFSET    0x0048
++#define RSP_READY_OFFSET    0x004C
++#define RSP_VALID_OFFSET    0x0050
++#define RX_END_CLR_OFFSET   0x0054
++#define VALID_CLR_OFFSET    0x0058
++
++#define AXI                 0x0
++#define AXI_STREAM          0x5
+ /* MAC Ctrl Register (MACHI) Bit Masks */
+ #define MACHI_MACADDR_MASK    0x0000FFFF     /* MAC high 16-bits mask */
+ #define MACHI_COOKED_MASK     0x00010000     /* obsolete flag */
+@@ -35,16 +44,12 @@
+ #define MDIOCTRL_MDIOIN_MASK  0x00000008    /* MDIO Input Mask */
+ 
+ /* Transmit Status Register (TPLR) Bit Masks */
+-#define TPLR_FRAME_ADDR_MASK  0x0FFF0000     /* Tx frame address */
+ #define TPLR_PACKET_LEN_MASK  0x00000FFF     /* Tx packet length */
+-#define TPLR_BUSY_MASK        0x80000000     /* Tx busy mask */
++#define TX_BUSY_MASK          0x00000001     /* Tx busy mask */
+ 
+ /* Receive Status Register (RSR) */
+-#define RSR_RECV_FIRST_MASK   0x0000000F      /* first available buffer (static) */
+-#define RSR_RECV_NEXT_MASK    0x000000F0      /* current rx buffer (volatile) */
+-#define RSR_RECV_LAST_MASK    0x00000F00      /* last available rx buffer (static) */
+-#define RSR_RECV_DONE_MASK    0x00001000      /* Rx complete */
+-#define RSR_RECV_IRQ_MASK     0x00002000      /* Rx irq bit */
++#define RSR_RECV_DONE_MASK   0x00000001      /* Rx complete */
++#define RSR_RECV_IRQ_MASK    0x00000002      /* Rx irq bit */
+ 
+ /* General Ethernet Definitions */
+ #define HEADER_OFFSET               12      /* Offset to length field */
